@@ -3,6 +3,9 @@
     const scopeOrigin = new URL(scope).origin;
     const cachePrefix = `arcane-pwa|${JSON.stringify([manifest.appId, scope])}|`;
     const cacheName = `${cachePrefix}resources`;
+    const metaCacheName = `${cachePrefix}meta`;
+    const generationPrefix = `${cachePrefix}generation|`;
+    const metaUrl = cacheUrl('.arcane-pwa/meta');
     const manifestUrl = cacheUrl('arcane-offline.json');
     const refreshStateUrl = cacheUrl('.arcane-pwa/refresh-state');
     const protocolUrls = new Set([cacheUrl('arcane-pwa.mjs'), cacheUrl(clientUrl)]);
@@ -12,7 +15,12 @@
     const refreshJobs = new Map();
     const ownedUrls = new Set();
     const navigationAliases = new Map();
+    const clientGenerations = new Map();
+    const generationRecords = new Map();
     let currentManifest = manifest;
+    let activeGeneration = null;
+    let installedGeneration = null;
+    let refreshGeneration = null;
     let refreshTask = null;
     let previousCaches = null;
     let manifestRestored = false;
@@ -21,6 +29,7 @@
     let priorUrls = null;
     let changeSaved = null;
     let refreshStateWrite = Promise.resolve();
+    let metaWrite = Promise.resolve();
 
     function cacheUrl(value) {
         const url = new URL(value, scope);
@@ -42,14 +51,36 @@
         return {value, assets, aliases};
     }
 
-    function useManifest({value, assets, aliases}) {
-        currentManifest = value;
+    function sameDeclaration(left, right) {
+        return Boolean(left && right)
+            && ['appVersion', 'sdkVersion', 'mode', 'revision'].every(
+                function sameWorkerDeclaration(field) {
+                    return left[field] === right[field];
+                }
+            );
+    }
+
+    function buildGenerationRecord(id, generationCacheName, inventory) {
+        const record = {
+            id,
+            cacheName: generationCacheName,
+            manifest: inventory.value,
+            assets: inventory.assets,
+            ownedUrls: new Set(inventory.assets),
+            navigationAliases: new Map(inventory.aliases)
+        };
+        generationRecords.set(generationCacheName, record);
+        return record;
+    }
+
+    function useManifest(inventory) {
+        currentManifest = inventory.value;
         ownedUrls.clear();
-        for (const asset of assets) {
+        for (const asset of inventory.assets) {
             ownedUrls.add(asset);
         }
         navigationAliases.clear();
-        for (const [alias, asset] of aliases) {
+        for (const [alias, asset] of inventory.aliases) {
             navigationAliases.set(alias, asset);
         }
     }
@@ -109,48 +140,226 @@
         return error;
     }
 
-    async function findCachedResource(url) {
-        const cache = await caches.open(cacheName);
-        const response = await cache.match(url);
-        if (response) {
-            return {cache, response, current: true};
+    function generationSequenceFromName(name) {
+        if (!name.startsWith(generationPrefix)) return 0;
+        const remainder = name.slice(generationPrefix.length);
+        const separator = remainder.indexOf('|');
+        const parsed = Number.parseInt(separator < 0 ? remainder : remainder.slice(0, separator), 10);
+        return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+    }
+
+    async function readMetaRecord() {
+        try {
+            const metaCache = await caches.open(metaCacheName);
+            const response = await metaCache.match(metaUrl);
+            if (!response) return null;
+            const value = await response.json();
+            return value && typeof value === 'object' ? value : null;
+        } catch {
+            return null;
         }
-        // Carry existing app resources forward without deleting older generations.
-        previousCaches ??= caches.keys().then(
-            function openPriorCaches(names) {
-                return Promise.all(
-                    names.reverse().filter(
-                        function priorAppCache(name) {
-                            return name.startsWith(cachePrefix) && name !== cacheName;
-                        }
-                    ).map(
-                        function openPriorCache(name) {
-                            return caches.open(name);
-                        }
-                    )
+    }
+
+    async function saveMetaRecord(updater) {
+        async function applyMetaUpdate() {
+            const existing = await readMetaRecord();
+            const next = await updater(existing ?? {nextSeq: 1, active: null, staged: null, clients: {}});
+            if (!next) return;
+            const metaCache = await caches.open(metaCacheName);
+            await metaCache.put(metaUrl, new Response(JSON.stringify(next)));
+        }
+        metaWrite = metaWrite.then(applyMetaUpdate, applyMetaUpdate);
+        return metaWrite;
+    }
+
+    async function allocateGeneration(targetManifest) {
+        const meta = await readMetaRecord();
+        const names = await caches.keys();
+        let maxSeq = Number.isInteger(meta?.nextSeq) && meta.nextSeq > 0 ? meta.nextSeq - 1 : 0;
+        for (const name of names) {
+            maxSeq = Math.max(maxSeq, generationSequenceFromName(name));
+        }
+        const seq = maxSeq + 1;
+        await saveMetaRecord(function advanceGenerationSeq(current) {
+            return {
+                ...current,
+                nextSeq: Math.max(current.nextSeq ?? 1, seq + 1)
+            };
+        });
+        const id = `${seq}|${targetManifest.mode}|${targetManifest.revision}|${targetManifest.appVersion}|${targetManifest.sdkVersion}`;
+        return {
+            id,
+            cacheName: `${generationPrefix}${id}`
+        };
+    }
+
+    async function loadPriorFallbackCaches(excludeCacheName = null) {
+        previousCaches = null;
+        const names = await caches.keys();
+        const selected = [];
+        if (activeGeneration?.cacheName && activeGeneration.cacheName !== excludeCacheName) {
+            selected.push(activeGeneration.cacheName);
+        }
+        const historical = names.filter(
+            function previousGeneration(name) {
+                return name !== excludeCacheName
+                    && name !== metaCacheName
+                    && !selected.includes(name)
+                    && (name.startsWith(generationPrefix) || name.startsWith(cachePrefix));
+            }
+        ).sort(function newestGenerationFirst(left, right) {
+            const seqDiff = generationSequenceFromName(right) - generationSequenceFromName(left);
+            if (seqDiff !== 0) return seqDiff;
+            if (left === cacheName) return -1;
+            if (right === cacheName) return 1;
+            return left < right ? 1 : left > right ? -1 : 0;
+        });
+        const allNames = [...selected, ...historical];
+        previousCaches = Promise.all(allNames.map(function openPriorCache(name) {
+            return caches.open(name);
+        }));
+        return previousCaches;
+    }
+
+    async function findCarryForwardResponse(url, excludeCacheName = null) {
+        const opened = await loadPriorFallbackCaches(excludeCacheName);
+        for (const cache of opened) {
+            const response = await cache.match(url);
+            if (response) {
+                return {cache, response};
+            }
+        }
+        return {cache: null, response: null};
+    }
+
+    async function findLegacyCachedResource(url) {
+        const names = await caches.keys();
+        const ordered = names.filter(
+            function legacyCacheCandidate(name) {
+                return name.startsWith(cachePrefix) && name !== metaCacheName && !name.startsWith(generationPrefix);
+            }
+        ).sort(function prioritizeResources(left, right) {
+            if (left === cacheName) return -1;
+            if (right === cacheName) return 1;
+            return 0;
+        });
+        for (const name of ordered) {
+            const cache = await caches.open(name);
+            const response = await cache.match(url);
+            if (response) {
+                return {cache, response, cacheName: name};
+            }
+        }
+        return {cache: null, response: null, cacheName: null};
+    }
+
+    async function resolveGenerationByCacheName(targetCacheName) {
+        if (!targetCacheName) return null;
+        if (refreshGeneration?.cacheName === targetCacheName) return refreshGeneration;
+        if (installedGeneration?.cacheName === targetCacheName) return installedGeneration;
+        if (activeGeneration?.cacheName === targetCacheName) return activeGeneration;
+        if (generationRecords.has(targetCacheName)) return generationRecords.get(targetCacheName);
+        try {
+            const cache = await caches.open(targetCacheName);
+            const response = await cache.match(manifestUrl);
+            if (response) {
+                const inventory = await readManifest(response.clone());
+                return buildGenerationRecord(
+                    targetCacheName.startsWith(generationPrefix) ? targetCacheName.slice(generationPrefix.length) : targetCacheName,
+                    targetCacheName,
+                    inventory
                 );
             }
-        );
-        for (const previous of await previousCaches) {
-            const retained = await previous.match(url);
-            if (retained) {
-                return {cache, response: retained, current: false};
-            }
+        } catch {
+            return null;
         }
-        return {cache, response: null, current: true};
+        return {
+            id: targetCacheName,
+            cacheName: targetCacheName,
+            manifest: currentManifest,
+            ownedUrls,
+            navigationAliases
+        };
+    }
+
+    async function restoreClientPins(meta) {
+        if (!meta?.clients || typeof meta.clients !== 'object') return;
+        for (const [clientId, pinnedCacheName] of Object.entries(meta.clients)) {
+            if (typeof pinnedCacheName !== 'string' || !pinnedCacheName) continue;
+            clientGenerations.set(clientId, pinnedCacheName);
+            await resolveGenerationByCacheName(pinnedCacheName);
+        }
     }
 
     async function restoreManifest() {
-        const cached = await findCachedResource(manifestUrl);
-        if (cached.response) {
-            const inventory = await readManifest(cached.response);
-            if (['appVersion', 'sdkVersion', 'mode', 'revision'].every(
-                function sameWorkerDeclaration(field) {
-                    return inventory.value[field] === manifest[field];
-                }
-            )) {
+        const meta = await readMetaRecord();
+        await restoreClientPins(meta);
+        if (meta?.active?.cacheName && meta?.active?.manifest) {
+            const inventory = manifestResources(meta.active.manifest);
+            activeGeneration = buildGenerationRecord(meta.active.id, meta.active.cacheName, inventory);
+            if (sameDeclaration(inventory.value, manifest)) {
                 useManifest(inventory);
             }
+            return;
+        }
+        const legacy = await findLegacyCachedResource(manifestUrl);
+        if (legacy.response) {
+            const inventory = await readManifest(legacy.response.clone());
+            activeGeneration = buildGenerationRecord('legacy', legacy.cacheName, inventory);
+            if (sameDeclaration(inventory.value, manifest)) {
+                useManifest(inventory);
+            }
+        }
+    }
+
+    function currentGeneration() {
+        return refreshGeneration ?? installedGeneration ?? activeGeneration ?? {
+            id: 'uninstalled',
+            cacheName,
+            manifest: currentManifest,
+            assets: [...ownedUrls],
+            ownedUrls,
+            navigationAliases
+        };
+    }
+
+    async function readPinnedGeneration(clientId) {
+        if (!clientId) return null;
+        if (clientGenerations.has(clientId)) {
+            return resolveGenerationByCacheName(clientGenerations.get(clientId));
+        }
+        const meta = await readMetaRecord();
+        const pinnedCacheName = meta?.clients?.[clientId];
+        if (typeof pinnedCacheName !== 'string' || !pinnedCacheName) return null;
+        clientGenerations.set(clientId, pinnedCacheName);
+        return resolveGenerationByCacheName(pinnedCacheName);
+    }
+
+    async function pinClientGeneration(clientId, targetCacheName) {
+        if (!clientId || !targetCacheName) return;
+        clientGenerations.set(clientId, targetCacheName);
+        await saveMetaRecord(function recordClientGenerationPin(current) {
+            return {
+                ...current,
+                clients: {
+                    ...(current.clients ?? {}),
+                    [clientId]: targetCacheName
+                }
+            };
+        }).catch(() => {});
+    }
+
+    async function generationHasAllAssets(targetCacheName, assets) {
+        try {
+            const cache = await caches.open(targetCacheName);
+            for (const asset of assets) {
+                if (!await cache.match(asset)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch {
+            return false;
         }
     }
 
@@ -169,21 +378,37 @@
         }
     );
 
-    async function fetchResource(request, url, validate) {
-        const cached = await findCachedResource(url);
-        // Earlier clients cannot initiate this protocol; upgrade only its owners on migration.
-        const protocolMigration = cached.response && !cached.current && protocolUrls.has(url);
-        if (cached.response && !validate && !protocolMigration) {
+    async function fetchResourceIntoGeneration(request, url, {
+        targetCacheName,
+        baseCacheName = null,
+        validate = false,
+        useFallbackCaches = false,
+        migrateProtocols = false
+    }) {
+        const targetCache = await caches.open(targetCacheName);
+        const alreadyInTarget = await targetCache.match(url);
+        let priorResponse = null;
+        if (baseCacheName && baseCacheName !== targetCacheName) {
+            const baseCache = await caches.open(baseCacheName);
+            priorResponse = await baseCache.match(url);
+        }
+        const carryResponse = !alreadyInTarget && !priorResponse && useFallbackCaches
+            ? (await findCarryForwardResponse(url, targetCacheName)).response
+            : null;
+        const validatorSource = alreadyInTarget ?? priorResponse ?? carryResponse;
+        const protocolMigration = Boolean(validatorSource) && !alreadyInTarget && protocolUrls.has(url)
+            && (migrateProtocols || !priorResponse);
+        if (alreadyInTarget && !validate && !protocolMigration) {
             return {
-                response: cached.response,
-                saved: cached.current ? Promise.resolve() : cached.cache.put(url, cached.response.clone()),
+                response: alreadyInTarget,
+                saved: Promise.resolve(),
                 checked: false,
                 error: null
             };
         }
         try {
             const headers = new Headers(request.headers);
-            const modified = protocolMigration ? null : cached.response?.headers.get('last-modified');
+            const modified = protocolMigration ? null : validatorSource?.headers.get('last-modified');
             headers.delete('if-none-match');
             if (modified) {
                 headers.set('if-modified-since', modified);
@@ -192,10 +417,12 @@
             }
             // This conditional request owns validation; CacheStorage owns the durable body.
             const response = await fetch(new Request(request, {headers, cache: 'no-store'}));
-            if (response.status === 304 && cached.response) {
+            if (response.status === 304 && validatorSource) {
                 return {
-                    response: cached.response,
-                    saved: cached.current ? Promise.resolve() : cached.cache.put(url, cached.response.clone()),
+                    response: validatorSource,
+                    saved: alreadyInTarget
+                        ? Promise.resolve()
+                        : targetCache.put(url, validatorSource.clone()),
                     checked: true,
                     error: null
                 };
@@ -207,7 +434,8 @@
                 // Parse the control document before replacing the last usable inventory.
                 await readManifest(response.clone());
             }
-            const previousModified = Date.parse(cached.response?.headers.get('last-modified'));
+            const compareSource = priorResponse ?? alreadyInTarget;
+            const previousModified = Date.parse(compareSource?.headers.get('last-modified'));
             const nextModified = Date.parse(response.headers.get('last-modified'));
             const changed = Number.isFinite(previousModified) && Number.isFinite(nextModified)
                 && previousModified !== nextModified;
@@ -220,26 +448,39 @@
             }
             return {
                 response,
-                saved: cached.cache.put(url, response.clone()),
+                saved: targetCache.put(url, response.clone()),
                 checked: true,
                 modified: changed,
                 error: null
             };
         } catch (cause) {
             const error = resourceError(url, cause);
-            if (!cached.response) {
+            const usableFallback = alreadyInTarget ?? priorResponse;
+            if (!usableFallback) {
                 throw error;
             }
-            return {response: cached.response, saved: Promise.resolve(), checked: false, error};
+            return {response: usableFallback, saved: Promise.resolve(), checked: false, error};
         }
     }
 
-    function resourceJob(request, url, validate = false) {
-        if (resourceJobs.has(url)) {
-            return resourceJobs.get(url);
+    function resourceJob(request, url, validate = false, options = {}) {
+        const targetCacheName = options.targetCacheName ?? currentGeneration().cacheName;
+        const jobKey = `${targetCacheName}\n${url}`;
+        if (resourceJobs.has(jobKey)) {
+            return resourceJobs.get(jobKey);
         }
-        const job = {result: fetchResource(request, url, validate), done: null, checked: false};
-        resourceJobs.set(url, job);
+        const job = {
+            result: fetchResourceIntoGeneration(request, url, {
+                targetCacheName,
+                baseCacheName: options.baseCacheName ?? null,
+                validate,
+                useFallbackCaches: options.useFallbackCaches === true,
+                migrateProtocols: options.migrateProtocols === true
+            }),
+            done: null,
+            checked: false
+        };
+        resourceJobs.set(jobKey, job);
         if (pendingChecks.has(url)) {
             refreshJobs.set(url, job);
         }
@@ -265,7 +506,7 @@
             }
         ).then(
             function releaseResource(error) {
-                resourceJobs.delete(url);
+                resourceJobs.delete(jobKey);
                 pendingChecks.delete(url);
                 if (refreshJobs.get(url) === job) {
                     // Retain cycle outcomes without retaining every completed response stream.
@@ -284,18 +525,19 @@
         return result.response.clone();
     }
 
-    async function populateResources(urls, validate = false) {
+    async function populateResources(urls, validate = false, options = {}) {
         let nextAsset = 0;
         const failures = [];
         let allChecked = true;
         async function fetchAssets() {
             while (nextAsset < urls.length) {
                 const url = urls[nextAsset++];
-                let job = (validate ? refreshJobs.get(url) : null) ?? resourceJob(new Request(url), url, validate);
+                let job = (validate ? refreshJobs.get(url) : null)
+                    ?? resourceJob(new Request(url), url, validate, options);
                 let error = await job.done;
                 if (validate && !error && !(await job.result).checked) {
                     // A concurrent cache carry-forward is complete, but has not checked this file.
-                    job = resourceJob(new Request(url), url, true);
+                    job = resourceJob(new Request(url), url, true, options);
                     error = await job.done;
                 }
                 if (error) {
@@ -316,17 +558,161 @@
 
     async function populateCache() {
         await restored;
-        const {failures, allChecked} = await populateResources(installationAssets);
+        const meta = await readMetaRecord();
+        const reusable = [meta?.staged, meta?.active].find(function matchingInstalledGeneration(candidate) {
+            return candidate?.cacheName?.startsWith(generationPrefix)
+                && sameDeclaration(candidate.workerManifest ?? candidate.manifest, manifest)
+                && manifest.mode !== 'development';
+        });
+        if (reusable && await generationHasAllAssets(reusable.cacheName, installationAssets)) {
+            installedGeneration = buildGenerationRecord(
+                reusable.id,
+                reusable.cacheName,
+                manifestResources(reusable.manifest)
+            );
+            lastChecked = Date.now();
+            return;
+        }
+        const {id, cacheName: nextCacheName} = await allocateGeneration(manifest);
+        const {failures, allChecked} = await populateResources(installationAssets, true, {
+            targetCacheName: nextCacheName,
+            baseCacheName: activeGeneration?.cacheName ?? null,
+            useFallbackCaches: true,
+            migrateProtocols: Boolean(activeGeneration && !sameDeclaration(activeGeneration.manifest, manifest))
+        });
         if (failures.length > 0) {
+            await caches.delete(nextCacheName).catch(() => false);
             throw new AggregateError(failures, 'The PWA resource generation could not be installed.');
+        }
+        let installedInventory = manifestResources(manifest);
+        try {
+            const nextCache = await caches.open(nextCacheName);
+            const manifestResponse = await nextCache.match(manifestUrl);
+            if (manifestResponse) {
+                installedInventory = await readManifest(manifestResponse.clone());
+            }
+        } catch {
+            // Retain the manifest bundled with this worker when the manifest URL is excluded.
+        }
+        installedGeneration = buildGenerationRecord(id, nextCacheName, installedInventory);
+        const generationMetadata = {
+            id: installedGeneration.id,
+            cacheName: installedGeneration.cacheName,
+            workerManifest: manifest,
+            manifest: installedGeneration.manifest
+        };
+        if (!activeGeneration) {
+            // Initial install commits immediately when no earlier generation serves open windows.
+            activeGeneration = installedGeneration;
+            await saveMetaRecord(function commitInitialGeneration(current) {
+                return {
+                    ...current,
+                    active: generationMetadata,
+                    staged: null
+                };
+            });
+        } else {
+            await saveMetaRecord(function recordStagedGeneration(current) {
+                return {
+                    ...current,
+                    staged: generationMetadata
+                };
+            });
         }
         if (allChecked) {
             lastChecked = Date.now();
         }
     }
 
+    async function pruneUnusedGenerations() {
+        const keep = new Set([metaCacheName]);
+        const meta = await readMetaRecord();
+        if (activeGeneration?.cacheName) keep.add(activeGeneration.cacheName);
+        if (installedGeneration?.cacheName) keep.add(installedGeneration.cacheName);
+        if (refreshGeneration?.cacheName) keep.add(refreshGeneration.cacheName);
+        if (meta?.staged?.cacheName) keep.add(meta.staged.cacheName);
+        let liveClients = [];
+        try {
+            if (self.clients?.matchAll) {
+                liveClients = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
+            }
+        } catch {
+            liveClients = [];
+        }
+        const clientsHaveIds = liveClients.some(function hasClientId(client) { return Boolean(client?.id); });
+        if (liveClients.length === 0 || clientsHaveIds) {
+            const activeClientIds = new Set(
+                liveClients.map(function clientIdentifier(client) { return client?.id; }).filter(Boolean)
+            );
+            const storedClients = meta?.clients && typeof meta.clients === 'object' ? {...meta.clients} : {};
+            let removedPin = false;
+            for (const [id, pinnedCacheName] of Object.entries(storedClients)) {
+                if (activeClientIds.has(id)) {
+                    keep.add(pinnedCacheName);
+                } else {
+                    delete storedClients[id];
+                    clientGenerations.delete(id);
+                    removedPin = true;
+                }
+            }
+            for (const [id, pinnedCacheName] of clientGenerations) {
+                if (activeClientIds.has(id)) {
+                    keep.add(pinnedCacheName);
+                } else {
+                    clientGenerations.delete(id);
+                }
+            }
+            if (removedPin) {
+                await saveMetaRecord(function pruneClosedClientPins(current) {
+                    return {
+                        ...current,
+                        clients: storedClients
+                    };
+                });
+            }
+        } else {
+            for (const pinnedCacheName of clientGenerations.values()) {
+                keep.add(pinnedCacheName);
+            }
+        }
+        if (refreshState?.stagingCacheName) {
+            keep.add(refreshState.stagingCacheName);
+        }
+        const names = await caches.keys();
+        for (const name of names) {
+            if (name.startsWith(generationPrefix) && !keep.has(name)) {
+                await caches.delete(name);
+            }
+        }
+    }
+
+    async function activateGeneration() {
+        await restored;
+        const promoted = installedGeneration ?? activeGeneration;
+        if (promoted && promoted.cacheName.startsWith(generationPrefix)) {
+            activeGeneration = promoted;
+            await saveMetaRecord(function commitActivatedGeneration(current) {
+                const clearStaged = current.staged?.cacheName === promoted.cacheName;
+                return {
+                    ...current,
+                    active: {
+                        id: promoted.id,
+                        cacheName: promoted.cacheName,
+                        manifest: promoted.manifest
+                    },
+                    ...(clearStaged ? {staged: null} : {})
+                };
+            });
+        }
+        await pruneUnusedGenerations();
+    }
+
     function onInstall(event) {
         event.waitUntil(populateCache().catch(reportFailureAndReject));
+    }
+
+    function onActivate(event) {
+        event.waitUntil(activateGeneration().catch(reportFailureAndReject));
     }
 
     function checkDue() {
@@ -337,39 +723,63 @@
     function saveRefreshState() {
         const content = JSON.stringify(refreshState);
         async function writeRefreshState() {
-            const cache = await caches.open(cacheName);
-            await cache.put(refreshStateUrl, new Response(content));
+            const metaCache = await caches.open(metaCacheName);
+            await metaCache.put(refreshStateUrl, new Response(content));
         }
         // Only writes to this one shared metadata entry require ordering.
         refreshStateWrite = refreshStateWrite.then(writeRefreshState, writeRefreshState);
         return refreshStateWrite;
     }
 
-    async function beginRefresh() {
-        const cache = await caches.open(cacheName);
-        const pending = await cache.match(refreshStateUrl);
+    async function beginRefresh(baseGen) {
+        const metaCache = await caches.open(metaCacheName);
+        const pending = await metaCache.match(refreshStateUrl);
         if (pending) {
             refreshState = await pending.json();
+            if (!refreshState.stagingCacheName) {
+                const {id, cacheName: stagingCacheName} = await allocateGeneration(currentManifest);
+                refreshState.stagingId = id;
+                refreshState.stagingCacheName = stagingCacheName;
+            }
+            const stagingCache = await caches.open(refreshState.stagingCacheName);
+            const baseCache = baseGen?.cacheName ? await caches.open(baseGen.cacheName) : null;
             for (const [url, previousModified] of Object.entries(refreshState.previousModified ?? {})) {
-                const response = await cache.match(url);
+                const response = (await stagingCache.match(url)) ?? (await baseCache?.match(url));
                 const modified = Date.parse(response?.headers.get('last-modified'));
                 if (Number.isFinite(modified) && modified !== previousModified) {
                     refreshState.changed = true;
                 }
             }
         } else {
-            const cached = await findCachedResource(manifestUrl);
             let prior = null;
-            if (cached.response) {
+            let priorCacheName = baseGen?.cacheName ?? null;
+            let priorResponse = priorCacheName
+                ? await (await caches.open(priorCacheName)).match(manifestUrl)
+                : null;
+            if (!priorResponse) {
+                const legacy = await findLegacyCachedResource(manifestUrl);
+                if (legacy.response) {
+                    priorResponse = legacy.response;
+                    priorCacheName = legacy.cacheName;
+                }
+            }
+            if (priorResponse) {
                 try {
-                    prior = await readManifest(cached.response);
+                    prior = await readManifest(priorResponse.clone());
                 } catch (error) {
                     // An unreadable prior inventory cannot establish additions; normal refresh can replace it.
                     console.error('PWA update detection could not read the prior inventory.', error);
                 }
             }
-            refreshState = {assets: prior?.assets ?? null, changed: false};
-            // Preserve the pre-refresh inventory before its cached response is replaced.
+            const {id, cacheName: stagingCacheName} = await allocateGeneration(currentManifest);
+            refreshState = {
+                assets: prior?.assets ?? null,
+                changed: false,
+                stagingId: id,
+                stagingCacheName,
+                baseCacheName: priorCacheName
+            };
+            // Preserve the pre-refresh inventory before staging any replacement candidate.
             await saveRefreshState();
         }
         priorUrls = refreshState.assets === null ? null : new Set(refreshState.assets);
@@ -381,12 +791,22 @@
         if (!checkDue()) {
             return {lastChecked, updateAvailable: false, error: null};
         }
-        await beginRefresh();
+        const baseGen = currentGeneration();
+        await beginRefresh(baseGen);
+        const stagingCacheName = refreshState.stagingCacheName;
+        const baseCacheName = refreshState.baseCacheName ?? baseGen.cacheName;
         const failures = [];
-        let inventory = resourceJob(new Request(manifestUrl), manifestUrl, true);
+        let remoteInventory = null;
+        let inventory = resourceJob(new Request(manifestUrl), manifestUrl, true, {
+            targetCacheName: stagingCacheName,
+            baseCacheName
+        });
         let error = await inventory.done;
         if (!error && !(await inventory.result).checked) {
-            inventory = resourceJob(new Request(manifestUrl), manifestUrl, true);
+            inventory = resourceJob(new Request(manifestUrl), manifestUrl, true, {
+                targetCacheName: stagingCacheName,
+                baseCacheName
+            });
             error = await inventory.done;
         }
         if (error) {
@@ -394,7 +814,8 @@
         } else {
             try {
                 const result = await inventory.result;
-                useManifest(await readManifest(result.response.clone()));
+                remoteInventory = await readManifest(result.response.clone());
+                useManifest(remoteInventory);
             } catch (cause) {
                 failures.push(resourceError(manifestUrl, cause));
             }
@@ -407,13 +828,38 @@
         for (const url of urls) {
             pendingChecks.add(url);
         }
-        const checked = await populateResources(urls, true);
+        const checked = await populateResources(urls, true, {
+            targetCacheName: stagingCacheName,
+            baseCacheName
+        });
         failures.push(...checked.failures);
         let updateAvailable = false;
         if (failures.length === 0) {
-            const cache = await caches.open(cacheName);
-            await cache.delete(refreshStateUrl);
-            updateAvailable = refreshState.changed;
+            const metaCache = await caches.open(metaCacheName);
+            await metaCache.delete(refreshStateUrl);
+            updateAvailable = refreshState.changed === true;
+            const committedInventory = remoteInventory ?? manifestResources(currentManifest);
+            const committed = buildGenerationRecord(
+                refreshState.stagingId,
+                stagingCacheName,
+                committedInventory
+            );
+            refreshGeneration = committed;
+            activeGeneration = committed;
+            if (installedGeneration) {
+                installedGeneration = committed;
+            }
+            await saveMetaRecord(function commitRefreshedGeneration(current) {
+                return {
+                    ...current,
+                    active: {
+                        id: committed.id,
+                        cacheName: committed.cacheName,
+                        manifest: committed.manifest
+                    }
+                };
+            });
+            await pruneUnusedGenerations();
             lastChecked = Date.now();
         }
         return {
@@ -452,6 +898,19 @@
             }
             return;
         }
+        if (event.data?.type === 'arcane.pwa.skipWaiting') {
+            const activation = typeof self.skipWaiting === 'function'
+                ? Promise.resolve(self.skipWaiting())
+                : Promise.resolve();
+            const replyPort = event.ports?.[0];
+            event.waitUntil(
+                activation.then(function notifySkipWaiting() {
+                    replyPort?.postMessage({type: 'arcane.pwa.skipWaiting', acknowledged: true});
+                    replyPort?.close();
+                }).catch(reportFailureAndReject)
+            );
+            return;
+        }
         if (event.data?.type !== 'arcane.pwa.refresh') {
             return;
         }
@@ -476,21 +935,23 @@
         );
     }
 
-    function navigationRedirect(url) {
-        const exact = navigationAliases.get(url);
+    function navigationRedirect(url, generation) {
+        const aliases = generation?.navigationAliases ?? navigationAliases;
+        const exact = aliases.get(url);
         if (exact) return {location: exact, resource: cacheUrl(exact)};
         const source = new URL(url);
         const query = source.search;
         if (!query) return null;
         source.search = '';
-        const selected = navigationAliases.get(source.href);
+        const selected = aliases.get(source.href);
         if (!selected) return null;
         const destination = new URL(selected);
         destination.search = destination.search ? `${destination.search}&${query.slice(1)}` : query;
         return {location: destination.href, resource: cacheUrl(selected)};
     }
 
-    function staticNavigationResource(url) {
+    function staticNavigationResource(url, generation) {
+        const genOwnedUrls = generation?.ownedUrls ?? ownedUrls;
         const document = new URL(url);
         if (document.origin !== scopeOrigin) return null;
         if (document.pathname.endsWith('/')) {
@@ -499,40 +960,79 @@
             return null;
         }
         document.search = '';
-        return ownedUrls.has(document.href) ? document.href : null;
+        return genOwnedUrls.has(document.href) ? document.href : null;
     }
 
-    async function requestedResource(request, url) {
+    async function selectGenerationForRequest(request, event) {
+        if (request.mode === 'navigate') {
+            const active = currentGeneration();
+            const isNestedFrame = request.destination === 'iframe' || request.destination === 'frame';
+            if (isNestedFrame && event.clientId) {
+                const parentGen = await readPinnedGeneration(event.clientId);
+                if (parentGen) {
+                    if (event.resultingClientId) {
+                        await pinClientGeneration(event.resultingClientId, parentGen.cacheName);
+                    }
+                    return parentGen;
+                }
+            }
+            const pinId = event.resultingClientId || event.clientId || null;
+            if (pinId) {
+                await pinClientGeneration(pinId, active.cacheName);
+            }
+            return active;
+        }
+        if (event.clientId) {
+            const pinned = await readPinnedGeneration(event.clientId);
+            if (pinned) {
+                if ((request.destination === 'worker' || request.destination === 'sharedworker')
+                    && event.resultingClientId) {
+                    await pinClientGeneration(event.resultingClientId, pinned.cacheName);
+                }
+                return pinned;
+            }
+        }
+        return currentGeneration();
+    }
+
+    async function requestedResource(request, url, event) {
         await restored;
-        const selectedQuery = ownedUrls.has(url) && new URL(url).search;
-        const redirect = request.mode === 'navigate' && !selectedQuery ? navigationRedirect(url) : null;
-        if (redirect && cacheUrl(redirect.location) !== url && ownedUrls.has(redirect.resource)) {
+        const generation = await selectGenerationForRequest(request, event);
+        const genOwnedUrls = generation.ownedUrls ?? ownedUrls;
+        const genCacheName = generation.cacheName;
+        const selectedQuery = genOwnedUrls.has(url) && new URL(url).search;
+        const redirect = request.mode === 'navigate' && !selectedQuery ? navigationRedirect(url, generation) : null;
+        if (redirect && cacheUrl(redirect.location) !== url && genOwnedUrls.has(redirect.resource)) {
             return {response: Response.redirect(redirect.location, 302), done: Promise.resolve(null)};
         }
-        if (!ownedUrls.has(url)) {
-            const document = request.mode === 'navigate' ? staticNavigationResource(url) : null;
+        if (!genOwnedUrls.has(url)) {
+            const document = request.mode === 'navigate' ? staticNavigationResource(url, generation) : null;
             if (document) {
                 // Reuse only the selected static document body. Keep the navigation URL
                 // intact; a query-specific response must never replace this shared entry.
-                const cached = await findCachedResource(document);
-                if (cached.response) {
+                const targetCache = await caches.open(genCacheName);
+                const cachedInGen = await targetCache.match(document);
+                if (cachedInGen) {
+                    return {response: cachedInGen, done: Promise.resolve(null)};
+                }
+                const legacy = await findLegacyCachedResource(document);
+                if (legacy.response) {
                     return {
-                        response: cached.response,
-                        done: cached.current ? Promise.resolve(null)
-                            : cached.cache.put(document, cached.response.clone()).then(function retainedDocument() {
-                                return null;
-                            })
+                        response: legacy.response,
+                        done: targetCache.put(document, legacy.response.clone()).then(function retainedDocument() {
+                            return null;
+                        })
                     };
                 }
             }
             return {response: await fetch(request), done: Promise.resolve(null)};
         }
-        const cache = await caches.open(cacheName);
+        const cache = await caches.open(genCacheName);
         const cached = await cache.match(url);
         if (cached) {
             return {response: cached, done: Promise.resolve(null)};
         }
-        const job = resourceJob(request, url, pendingChecks.has(url));
+        const job = resourceJob(request, url, pendingChecks.has(url), {targetCacheName: genCacheName});
         return {response: resourceResponse(await job.result), done: job.done};
     }
 
@@ -545,11 +1045,14 @@
         if (new URL(url).origin !== scopeOrigin && !ownedUrls.has(url)) {
             return;
         }
-        if (manifestRestored && !ownedUrls.has(url)
-            && !(request.mode === 'navigate' && (navigationRedirect(url) || staticNavigationResource(url)))) {
+        const pinnedGen = event.clientId ? generationRecords.get(clientGenerations.get(event.clientId)) : null;
+        const syncGen = pinnedGen ?? currentGeneration();
+        if (manifestRestored
+            && !(syncGen.ownedUrls?.has(url) || ownedUrls.has(url))
+            && !(request.mode === 'navigate' && (navigationRedirect(url, syncGen) || staticNavigationResource(url, syncGen)))) {
             return;
         }
-        const resource = requestedResource(request, url);
+        const resource = requestedResource(request, url, event);
         event.respondWith(
             resource.then(
                 function requestedResponse(result) {
@@ -570,13 +1073,14 @@
     }
 
     self.addEventListener('install', onInstall);
+    self.addEventListener('activate', onActivate);
     self.addEventListener('fetch', onFetch);
     self.addEventListener('message', onMessage);
 })({
     "schemaVersion": 1,
     "appId": "arcane-pm",
     "appVersion": "0.1.0",
-    "sdkVersion": "0.88.1",
+    "sdkVersion": "1.0.0",
     "revision": "development",
     "mode": "development",
     "assets": [
@@ -672,6 +1176,7 @@
         "/node_modules/arcane-os/browser-runtime/core/app-control.mjs",
         "/node_modules/arcane-os/browser-runtime/core/client.mjs",
         "/node_modules/arcane-os/browser-runtime/core/contracts.mjs",
+        "/node_modules/arcane-os/browser-runtime/core/native-diagnostics.mjs",
         "/node_modules/arcane-os/browser-runtime/dependencies/event-pubsub/dependencies/strong-type/index.js",
         "/node_modules/arcane-os/browser-runtime/dependencies/event-pubsub/dependencies/strong-type/licence",
         "/node_modules/arcane-os/browser-runtime/dependencies/event-pubsub/dependencies/strong-type/package.json",
@@ -826,6 +1331,8 @@
         "/node_modules/arcane-os/runtime/arcane/modules/MemoryRecords.js",
         "/node_modules/arcane-os/runtime/arcane/modules/MessageAdvisory.js",
         "/node_modules/arcane-os/runtime/arcane/modules/ModelDefinition.js",
+        "/node_modules/arcane-os/runtime/arcane/modules/NativeSpeechCapture.js",
+        "/node_modules/arcane-os/runtime/arcane/modules/NativeSpeechPlayback.js",
         "/node_modules/arcane-os/runtime/arcane/modules/Ollama.js",
         "/node_modules/arcane-os/runtime/arcane/modules/OllamaModelIdentifier.js",
         "/node_modules/arcane-os/runtime/arcane/modules/OllamaSettings.js",
