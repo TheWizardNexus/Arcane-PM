@@ -1080,7 +1080,7 @@
     "schemaVersion": 1,
     "appId": "arcane-pm",
     "appVersion": "0.1.0",
-    "sdkVersion": "1.0.1",
+    "sdkVersion": "1.0.2",
     "revision": "development",
     "mode": "development",
     "assets": [
